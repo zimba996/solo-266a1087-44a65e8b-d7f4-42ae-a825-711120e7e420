@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}客服查单 · {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>凭门店 + 原单号查历史订单</h1>
+  <p>门店独立库停用后，所有历史订单的“门店原单号 → 中心单号”对照都保存在合库台；输入门店编码与原单号即可定位。</p>
+</div>
+
+<section class="card">
+  <form method="get" action="{{ url_for('main.lookup_page') }}" class="search-bar" style="margin-bottom:0">
+    <input type="text" name="store_code" list="store-list" value="{{ store_code }}"
+           placeholder="门店编码，如 ST01" required style="max-width:260px">
+    <input type="text" name="original_no" value="{{ original_no }}"
+           placeholder="门店原单号，如 SO-1001" required>
+    <button class="btn btn-primary" type="submit">查询历史订单</button>
+    <datalist id="store-list">
+      {% for s in stores %}<option value="{{ s.store_code }}">{{ s.store_name }}</option>{% endfor %}
+    </datalist>
+  </form>
+</section>
+
+{% if searched and not result %}
+<section class="card">
+  <div class="empty">
+    <span class="icon">🔍</span>
+    未找到门店 <strong>{{ store_code }}</strong> 下原单号为 <strong class="mono">{{ original_no }}</strong> 的对照记录。
+    <div class="mt-2 small">请核对门店编码与原单号；若该分库合库失败（如存在孤儿明细），本批对照不会生效，可在
+      <a href="{{ url_for('main.index') }}">合库页</a>查看批次状态。</div>
+  </div>
+</section>
+{% endif %}
+
+{% if result %}
+<section class="card">
+  <div class="card-title">
+    <h2>查询结果：中心订单 <span class="mono">{{ result.central_order_no }}</span>
+      {% if result.renumbered %}<span class="badge badge-renum">重号已换号</span>{% else %}<span class="badge badge-merged">原号保留</span>{% endif %}
+    </h2>
+    <a class="btn btn-secondary btn-sm" href="{{ url_for('main.order_detail', order_id=result.order_id) }}">打开订单详情</a>
+  </div>
+
+  <dl class="kv">
+    <dt>门店</dt><dd>{{ result.store_code }}{% if result.mapping_store_name %}（{{ result.mapping_store_name }}）{% endif %}</dd>
+    <dt>门店原单号</dt><dd class="mono">{{ result.original_order_no }}</dd>
+    <dt>中心单号</dt><dd class="mono"><strong>{{ result.central_order_no }}</strong></dd>
+    <dt>订单状态</dt><dd>{{ result.order_status }}</dd>
+    <dt>客户</dt><dd>{{ result.customer_name or '—' }} {% if result.contact %}<span class="muted">/ {{ result.contact }}</span>{% endif %}</dd>
+    <dt>订单金额</dt><dd><strong>¥{{ result.total_amount | money }}</strong>（{{ result.item_count }} 条明细）</dd>
+    <dt>原下单时间</dt><dd>{{ result.occurred_at or '—' }}</dd>
+    <dt>入库时间</dt><dd>{{ result.ingested_at }}</dd>
+    <dt>来源批次</dt><dd>#{{ result.batch_id }}{% if result.batch_filename %} · <span class="mono">{{ result.batch_filename }}</span>{% endif %}
+      · <a href="{{ url_for('main.batch_detail', batch_id=result.batch_id) }}">批次对照页</a></dd>
+    {% if result.remark %}<dt>备注</dt><dd>{{ result.remark }}</dd>{% endif %}
+  </dl>
+</section>
+
+<section class="card">
+  <div class="card-title"><h2>订单明细（随原单迁入）</h2></div>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>行</th><th>商品编码</th><th>商品名称</th><th class="num">数量</th><th class="num">单价</th><th class="num">小计</th></tr></thead>
+      <tbody>
+      {% for it in items %}
+        <tr>
+          <td>{{ it.line_no }}</td>
+          <td class="mono">{{ it.sku or '—' }}</td>
+          <td>{{ it.product_name }}</td>
+          <td class="num">{{ it.quantity }}</td>
+          <td class="num">¥{{ it.unit_price | money }}</td>
+          <td class="num">¥{{ it.amount | money }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="6"><div class="empty">该订单没有明细行。</div></td></tr>
+      {% endfor %}
+      </tbody>
+      <tfoot>
+        <tr><td colspan="5" class="right"><strong>合计</strong></td>
+          <td class="num"><strong>¥{{ result.total_amount | money }}</strong></td></tr>
+      </tfoot>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+{% if not searched %}
+<section class="card">
+  <h2>查询说明</h2>
+  <ul class="small" style="margin:0; padding-left:20px; line-height:2">
+    <li>所有成功合库的门店订单都会生成一条<strong>单号对照</strong>，包括没有重号、保留原单号的订单。</li>
+    <li>若旧单原号与中心已有单号重号（以入库先后判定），旧单换为 <code class="mono">原单号-门店编码</code>，凭原单号仍可在此查到。</li>
+    <li>合库批次因孤儿明细等原因失败时，该批订单、明细、对照全部不生效，查询结果为空。</li>
+  </ul>
+</section>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,111 @@
+{% extends "base.html" %}
+{% block title %}合库批次 #{{ batch.id }} · {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div>
+    <h1>合库批次 #{{ batch.id }}
+      <span id="batch-status-badge" class="badge badge-{{ batch.status }}">
+        {{ {'queued':'排队中','processing':'合库中','succeeded':'已完成','failed':'失败'}[batch.status] }}
+      </span>
+      {% if reused %}<span class="badge badge-central">首次记录·重复上传</span>{% endif %}
+    </h1>
+    <p>门店 <strong>{{ batch.store_code }}</strong>{% if batch.store_name %}（{{ batch.store_name }}）{% endif %}
+       · 文件 <span class="mono">{{ batch.filename }}</span>
+       · SHA-256 <span class="mono" title="{{ batch.file_sha256 }}">{{ batch.file_sha256[:16] }}…</span></p>
+  </div>
+  <div>
+    <a class="btn btn-secondary" href="{{ url_for('main.index') }}">← 返回上传页</a>
+    <a class="btn btn-primary" href="{{ url_for('main.lookup_page', store_code=batch.store_code) }}">按门店查单</a>
+  </div>
+</div>
+
+{% if reused %}
+<div class="alert-box alert-info">
+  检测到同一门店重传<strong>同一文件</strong>，本页即首次合库批次的单号对照结果；系统未重复迁入任何订单。
+</div>
+{% endif %}
+
+{% if batch.status in ('queued', 'processing') %}
+<section class="card" id="batch-panel" data-batch-id="{{ batch.id }}">
+  <h2><span class="spinner"></span><span id="batch-progress-text">
+    {{ '已提交，等待队列调度……' if batch.status == 'queued' else '正在单事务迁入订单与明细，期间网页开单会在队列中等待……' }}
+  </span></h2>
+  <div class="flex-between mt-2">
+    <span class="muted small">批次提交于 {{ batch.created_at }}{% if batch.started_at %} · 开始处理 {{ batch.started_at }}{% endif %}</span>
+    <span class="timer-big" id="batch-timer" style="font-size:22px">0.0 s</span>
+  </div>
+</section>
+{% endif %}
+
+{% if batch.status == 'failed' %}
+<section class="card">
+  <h2 style="color:var(--red)">合库失败，本批数据未生效</h2>
+  <div class="alert-box alert-error">
+    错误类型：{{ batch.error_kind or 'unknown' }}<br>
+    {{ batch.message }}
+  </div>
+  <p class="small muted">
+    本次批次的订单、明细与单号对照均已随事务回滚，中心库中不会留下本门店数据。
+    请修正分库（例如补齐明细对应的原订单）后，以<strong>新文件</strong>重新上传；同一文件重复上传仍会返回此首次失败记录。
+  </p>
+  <a class="btn btn-primary" href="{{ url_for('main.lookup_page', store_code=batch.store_code) }}">验证查不到本批订单</a>
+</section>
+{% endif %}
+
+{% if batch.status == 'succeeded' %}
+<div class="stat-cards">
+  <div class="stat-card"><div class="label">分库订单</div><div class="value">{{ batch.total_orders }}</div></div>
+  <div class="stat-card"><div class="label">迁入明细</div><div class="value">{{ batch.inserted_items }}</div></div>
+  <div class="stat-card"><div class="label">重号换号</div><div class="value" style="color:var(--amber)">{{ batch.renumbered }}</div></div>
+  <div class="stat-card"><div class="label">单号对照</div><div class="value">{{ batch.mappings_count }}</div></div>
+</div>
+
+<section class="card">
+  <div class="card-title">
+    <h2>单号对照（门店原单号 → 中心单号）</h2>
+    <span class="small muted">共 {{ total_map }} 条{% if batch.skipped_existing %} · 跳过已入库原单 {{ batch.skipped_existing }} 张{% endif %}</span>
+  </div>
+  <form class="search-bar" method="get">
+    <input type="text" name="q" value="{{ q }}" placeholder="搜索原单号 / 中心单号 / 客户名">
+    <button class="btn btn-secondary btn-sm" type="submit">搜索</button>
+    {% if q %}<a class="btn btn-secondary btn-sm" href="{{ url_for('main.batch_detail', batch_id=batch.id) }}">清除</a>{% endif %}
+  </form>
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr><th>原单号</th><th>中心单号（最终）</th><th>换号</th><th>客户</th><th class="num">金额</th><th class="num">明细</th><th>入库时间</th><th></th></tr>
+      </thead>
+      <tbody>
+      {% for m in mappings %}
+        <tr>
+          <td class="mono">{{ m.original_order_no }}</td>
+          <td class="mono"><a href="{{ url_for('main.order_detail', order_id=m.order_id) }}"><strong>{{ m.central_order_no }}</strong></a></td>
+          <td>{% if m.renumbered %}<span class="badge badge-renum">已换号</span>{% else %}<span class="badge badge-muted">保留原号</span>{% endif %}</td>
+          <td>{{ m.customer_name or '—' }}</td>
+          <td class="num">¥{{ m.total_amount | money }}</td>
+          <td class="num">{{ m.line_count }}</td>
+          <td class="small muted">{{ m.mapped_at[5:16] }}</td>
+          <td><a class="btn btn-secondary btn-sm" href="{{ url_for('main.lookup_page', store_code=batch.store_code, original_no=m.original_order_no) }}">查单</a></td>
+        </tr>
+      {% else %}
+        <tr><td colspan="8"><div class="empty">没有匹配的对照记录。</div></td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if total_pages > 1 %}
+  <div class="pagination">
+    {% if page > 1 %}<a href="?q={{ q }}&page={{ page - 1 }}">上一页</a>{% endif %}
+    <span class="info">第 {{ page }} / {{ total_pages }} 页</span>
+    {% if page < total_pages %}<a href="?q={{ q }}&page={{ page + 1 }}">下一页</a>{% endif %}
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if batch.status in ('queued', 'processing') %}
+<script>
+  // 服务端已渲染初始状态；轮询脚本由 app.js 的 initBatchPage 接管
+</script>
+{% endif %}
+{% endblock %}

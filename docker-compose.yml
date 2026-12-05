@@ -1,0 +1,26 @@
+services:
+  web:
+    build: .
+    image: store-order-merge:latest
+    container_name: store-order-merge-web
+    ports:
+      - "8000:8000"
+    environment:
+      CENTRAL_DB: /app/data/central.db
+      UPLOAD_DIR: /app/data/uploads
+      # 首次启动写入两条中心演示订单（含 SO-1001/SO-1002），
+      # 上传 samples/ 下的分库即可直观看到“重号换号”。
+      SEED_DEMO: "1"
+      RUN_QUEUE_WORKER: "1"
+      MAX_UPLOAD_MB: "64"
+      TZ: Asia/Shanghai
+    volumes:
+      # 中心库与上传原件持久化到宿主机 ./data
+      - ./data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5).status==200 else 1)"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 8s

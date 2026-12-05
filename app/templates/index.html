@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}合库上传 · {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>门店分库合库</h1>
+  <p>上传门店停用前的 SQLite 订单分库（仅含 <code class="schema">orders</code> 订单表与 <code class="schema">order_items</code> 明细表）。
+     仅与中心订单重号的旧单会换号，明细随原单迁入；发现孤儿明细时整批回滚。</p>
+</div>
+
+<div class="stat-cards">
+  <div class="stat-card"><div class="label">中心订单总数</div><div class="value">{{ stats.orders }}</div></div>
+  <div class="stat-card"><div class="label">已迁入门店单</div><div class="value">{{ stats.merged }}</div></div>
+  <div class="stat-card"><div class="label">单号对照条数</div><div class="value">{{ stats.mappings }}</div></div>
+  <div class="stat-card"><div class="label">合库成功 / 失败批次</div>
+    <div class="value">{{ stats.batches_ok }} <span class="muted" style="font-size:15px">/ {{ stats.batches_failed }}</span></div></div>
+</div>
+
+<div class="grid grid-2">
+  <section class="card">
+    <div class="card-title"><h2>上传门店分库</h2>
+      <span class="queue-pill"><span class="dot-live {{ 'off' if queue_counts.running == 0 and queue_counts.queued == 0 }}"></span>
+        队列：排队 {{ queue_counts.queued }} · 处理中 {{ queue_counts.running }}</span>
+    </div>
+    <form action="{{ url_for('main.merge_upload') }}" method="post" enctype="multipart/form-data">
+      <div class="form-row">
+        <label for="store_code">门店编码 <span style="color:var(--red)">*</span></label>
+        <input type="text" id="store_code" name="store_code" list="store-list" required
+               placeholder="例如 ST01（客服凭此编码 + 原单号查单）">
+        <datalist id="store-list">
+          {% for s in stores %}<option value="{{ s.store_code }}">{{ s.store_name }}</option>{% endfor %}
+        </datalist>
+        <div class="hint">同一门店重传同一文件（SHA-256 相同）将直接返回首次单号对照，不重复迁入。</div>
+      </div>
+      <div class="form-row">
+        <label for="store_name">门店名称（可选）</label>
+        <input type="text" id="store_name" name="store_name" placeholder="例如 城南旗舰店">
+      </div>
+      <div class="form-row">
+        <label for="branch_file">分库文件 <span style="color:var(--red)">*</span></label>
+        <input type="file" id="branch_file" name="branch_file" accept=".db,.sqlite,.sqlite3,.db3" required>
+        <div class="hint">文件内必须恰好有订单、明细两张用户表；明细表通过 <code class="schema">order_no</code> 关联订单原单号。</div>
+      </div>
+      <div class="flex-between">
+        <button type="submit" class="btn btn-primary">上传并加入合库队列</button>
+        <a class="btn btn-secondary" href="{{ url_for('main.lookup_page') }}">去查历史订单 →</a>
+      </div>
+    </form>
+    <div class="alert-box alert-info mt-3">
+      <strong>演示样例（仓库 <code class="schema">samples/</code> 目录，Docker 启动后可直接上传）：</strong><br>
+      · <code class="mono">branch_store_01.db</code>（ST01 城南店，含与中心演示单重号的 SO-1001）<br>
+      · <code class="mono">branch_store_02.db</code>（ST02 城北店，含重号 SO-1002）<br>
+      · <code class="mono">branch_bad_orphan.db</code>（ST03 含孤儿明细，用于验证整批失败回滚）
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-title"><h2>最近合库批次</h2>
+      <a class="btn btn-secondary btn-sm" href="{{ url_for('main.orders_list') }}">中心订单列表</a>
+    </div>
+    {% if batches %}
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>#</th><th>门店</th><th>文件</th><th>状态</th><th>订单/换号</th><th>时间</th></tr></thead>
+        <tbody>
+        {% for b in batches %}
+          <tr>
+            <td><a href="{{ url_for('main.batch_detail', batch_id=b.id) }}">#{{ b.id }}</a></td>
+            <td>{{ b.store_code }}<div class="small muted">{{ b.store_name }}</div></td>
+            <td class="mono small" title="{{ b.filename }}">{{ b.filename[:22] }}</td>
+            <td><span class="badge badge-{{ b.status }}">
+              {{ {'queued':'排队中','processing':'合库中','succeeded':'成功','failed':'失败'}[b.status] }}</span></td>
+            <td class="num">{{ b.inserted_orders or b.total_orders }} / {{ b.renumbered }}</td>
+            <td class="small muted">{{ b.created_at[5:16] }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="empty"><span class="icon">🗂️</span>还没有合库批次，上传第一个门店分库开始吧。</div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

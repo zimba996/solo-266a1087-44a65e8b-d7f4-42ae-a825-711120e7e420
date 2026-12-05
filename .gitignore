@@ -1,0 +1,26 @@
+# 运行时数据（中心库、上传分库），不入库
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# 但提交随仓库分发的演示分库样例
+!samples/
+!samples/*.db
+!samples/*.sqlite*
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+
+# 编辑器/系统
+.vscode/
+.idea/
+.DS_Store

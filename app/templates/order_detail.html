@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}订单 {{ order.order_no }} · {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div>
+    <h1>订单 <span class="mono">{{ order.order_no }}</span>
+      {% if order.source == 'central' %}<span class="badge badge-central">中心开单</span>
+      {% else %}<span class="badge badge-merged">门店合库</span>
+        {% if mapping and mapping.renumbered %}<span class="badge badge-renum">重号换号</span>{% endif %}
+      {% endif %}
+    </h1>
+    <p class="small muted">入库时间 {{ order.created_at }} · 状态 {{ order.status }}</p>
+  </div>
+  <div>
+    <a class="btn btn-secondary" href="{{ url_for('main.orders_list') }}">← 订单列表</a>
+    {% if mapping %}
+      <a class="btn btn-primary" href="{{ url_for('main.lookup_page', store_code=mapping.store_code, original_no=mapping.original_order_no) }}">客服查单页</a>
+    {% endif %}
+  </div>
+</div>
+
+{% if mapping %}
+<section class="card">
+  <h2>单号对照</h2>
+  <dl class="kv">
+    <dt>门店编码</dt><dd>{{ mapping.store_code }}（{{ mapping.store_name }}）</dd>
+    <dt>门店原单号</dt><dd class="mono">{{ mapping.original_order_no }}</dd>
+    <dt>中心单号</dt><dd class="mono"><strong>{{ mapping.central_order_no }}</strong></dd>
+    <dt>是否换号</dt><dd>{{ '是：原单号与中心订单重号，按入库先后由中心已存在单号保留，旧单换号' if mapping.renumbered else '否：无重号，原单号直接作为中心单号' }}</dd>
+    <dt>来源批次</dt><dd><a href="{{ url_for('main.batch_detail', batch_id=mapping.batch_id) }}">批次 #{{ mapping.batch_id }}</a></dd>
+  </dl>
+</section>
+{% endif %}
+
+<section class="card">
+  <h2>订单信息</h2>
+  <dl class="kv">
+    <dt>客户</dt><dd>{{ order.customer_name or '—' }} {% if order.contact %}<span class="muted">/ {{ order.contact }}</span>{% endif %}</dd>
+    <dt>订单金额</dt><dd><strong>¥{{ order.total_amount | money }}</strong></dd>
+    <dt>原下单时间</dt><dd>{{ order.occurred_at or '—' }}</dd>
+    <dt>备注</dt><dd>{{ order.remark or '—' }}</dd>
+  </dl>
+</section>
+
+<section class="card">
+  <div class="card-title"><h2>明细（{{ items|length }} 行）</h2></div>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>行</th><th>商品编码</th><th>商品名称</th><th class="num">数量</th><th class="num">单价</th><th class="num">小计</th></tr></thead>
+      <tbody>
+      {% for it in items %}
+        <tr>
+          <td>{{ it.line_no }}</td>
+          <td class="mono">{{ it.sku or '—' }}</td>
+          <td>{{ it.product_name }}</td>
+          <td class="num">{{ it.quantity }}</td>
+          <td class="num">¥{{ it.unit_price | money }}</td>
+          <td class="num">¥{{ it.amount | money }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+      <tfoot>
+        <tr><td colspan="5" class="right"><strong>合计</strong></td>
+          <td class="num"><strong>¥{{ order.total_amount | money }}</strong></td></tr>
+      </tfoot>
+    </table>
+  </div>
+</section>
+{% endblock %}

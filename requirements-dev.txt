@@ -1,0 +1,5 @@
+# 本地自测/开发额外依赖（Docker 镜像只装 requirements.txt）
+-r requirements.txt
+pytest>=8.0
+requests>=2.31
+PyYAML>=6.0

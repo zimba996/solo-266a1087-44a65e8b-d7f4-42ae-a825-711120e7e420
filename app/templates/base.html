@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{{ app_name }}{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="container topbar-inner">
+    <a class="brand" href="{{ url_for('main.index') }}">
+      <span class="brand-mark">合</span>
+      <span>门店订单合库台</span>
+    </a>
+    <nav class="nav">
+      <a href="{{ url_for('main.index') }}" class="{{ 'active' if request.endpoint == 'main.index' }}">合库上传</a>
+      <a href="{{ url_for('main.lookup_page') }}" class="{{ 'active' if request.endpoint == 'main.lookup_page' }}">客服查单</a>
+      <a href="{{ url_for('main.order_new') }}" class="{{ 'active' if request.endpoint == 'main.order_new' }}">中心开单</a>
+      <a href="{{ url_for('main.orders_list') }}" class="{{ 'active' if request.endpoint == 'main.orders_list' }}">中心订单</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container main">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <div class="flashes">
+        {% for category, msg in messages %}
+          <div class="flash flash-{{ category }}">{{ msg }}</div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+
+<footer class="footer">
+  <div class="container">
+    <span>Flask + SQLite · 分库合入中心库 · 重号按入库先后换号 · 孤儿明细整批回滚</span>
+  </div>
+</footer>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

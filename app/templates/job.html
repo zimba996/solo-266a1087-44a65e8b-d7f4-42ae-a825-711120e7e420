@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}任务 {{ job.job_uuid[:8] }} · {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>
+    {{ '中心开单任务' if job.kind == 'create_order' else '合库任务' }}
+    <span id="job-status-badge" class="badge badge-{{ job.status }}">{{
+      {'queued':'排队中','running':'处理中','succeeded':'已完成','failed':'失败'}[job.status] }}</span>
+  </h1>
+  <p class="mono small muted">任务 ID：{{ job.job_uuid }}</p>
+</div>
+
+<section class="card" id="job-panel"
+         data-job-uuid="{{ job.job_uuid }}"
+         data-enqueued-ms="{{ job.enqueued_ms }}">
+  <div class="flex-between">
+    <div>
+      <div class="label muted small">实际等待时长（提交 → 完成）</div>
+      <div class="timer-big" id="job-timer"
+           {% if job.status in ('succeeded','failed') %}data-terminal="1"{% endif %}>
+        {% if job.status in ('succeeded','failed') %}{{ '%.2f'|format(job.total_wait_ms / 1000) }} 秒{% else %}0.00 秒{% endif %}
+      </div>
+      <div class="small muted mt-2" id="wait-breakdown">
+        {% if job.queue_wait_ms %}排队等待 {{ '%.2f'|format(job.queue_wait_ms / 1000) }} 秒 ·
+          实际处理 {{ '%.2f'|format(job.process_ms / 1000) }} 秒{% endif %}
+      </div>
+    </div>
+    <div style="text-align:right" class="small muted">
+      <div>提交：{{ job.enqueued_at }}</div>
+      <div>开始：{{ job.started_at or '—' }}</div>
+      <div>完成：{{ job.finished_at or '—' }}</div>
+    </div>
+  </div>
+
+  <div class="steps" id="job-steps">
+    <div class="step {{ 'done' if job.enqueued_at }} " data-step="enqueue">
+      <div class="dot"></div><div class="label">已提交排队</div><div class="time">{{ job.enqueued_at[11:] if job.enqueued_at else '' }}</div>
+    </div>
+    <div class="step {{ 'done' if job.started_at and job.status != 'running' else ('running' if job.status == 'running' else '') }}" data-step="start">
+      <div class="dot"></div><div class="label">Worker 开始处理</div><div class="time">{{ job.started_at[11:] if job.started_at else '' }}</div>
+    </div>
+    <div class="step {{ 'done' if job.status == 'succeeded' else '' }}" data-step="finish">
+      <div class="dot"></div><div class="label">{{ '处理完成' if job.status == 'succeeded' else ('处理失败' if job.status == 'failed' else '等待完成') }}</div>
+      <div class="time">{{ job.finished_at[11:] if job.finished_at else '' }}</div>
+    </div>
+  </div>
+
+  <div id="job-result" {% if job.status != 'succeeded' %}hidden{% endif %}>
+    {% if job.status == 'succeeded' and result %}
+      {% if job.kind == 'create_order' and result.order_id %}
+        <div class="alert-box alert-info">
+          ✅ 中心订单已创建：单号 <strong class="mono">{{ result.order_no }}</strong>，
+          金额 ¥{{ '%.2f'|format(result.total_amount or 0) }}，明细 {{ result.item_count }} 条。
+          <div class="mt-2">
+            <a class="btn btn-primary btn-sm" href="{{ url_for('main.order_detail', order_id=result.order_id) }}">查看订单</a>
+            <a class="btn btn-secondary btn-sm" href="{{ url_for('main.order_new') }}">再开一单</a>
+          </div>
+        </div>
+      {% elif job.kind == 'merge' and result.batch_id %}
+        <div class="alert-box alert-info">
+          ✅ 合库批次 #{{ result.batch_id }} 完成：迁入订单 {{ result.inserted_orders or 0 }} 张、
+          明细 {{ result.inserted_items or 0 }} 条、换号 {{ result.renumbered or 0 }} 张。
+          <div class="mt-2"><a class="btn btn-primary btn-sm" href="{{ url_for('main.batch_detail', batch_id=result.batch_id) }}">查看单号对照</a></div>
+        </div>
+      {% else %}
+        <pre class="mono small">{{ result | tojson(indent=2) }}</pre>
+      {% endif %}
+    {% endif %}
+  </div>
+
+  <div id="job-error" class="alert-box alert-error" {% if job.status != 'failed' %}hidden{% endif %}>
+    {{ job.error }}
+    <div class="mt-2">
+      {% if job.kind == 'create_order' %}
+        <a class="btn btn-secondary btn-sm" href="{{ url_for('main.order_new') }}">返回修改后重新开单</a>
+      {% else %}
+        <a class="btn btn-secondary btn-sm" href="{{ url_for('main.index') }}">返回合库页查看批次</a>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="mt-3">
+    {% if job.kind == 'create_order' %}
+      <a class="btn btn-secondary" href="{{ url_for('main.orders_list') }}">中心订单列表</a>
+    {% else %}
+      <a class="btn btn-secondary" href="{{ url_for('main.index') }}">合库首页</a>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}
