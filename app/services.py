@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .db import connect, now_ms, now_text  # noqa: F401  (now_ms 供外部复用)
+from .db import connect, now_ms, now_text
 
 
 class MergeError(Exception):
@@ -303,16 +303,18 @@ def create_batch(
     file_path: str | Path,
     sha256: str,
     file_size: int,
+    validate_delay_ms: int = 0,
 ) -> int:
     con = connect(db_path, autocommit=True)
     try:
         cur = con.execute(
             """INSERT INTO merge_batches(
                    batch_uuid, store_code, store_name, filename, file_path,
-                   file_sha256, file_size, status, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)""",
+                   file_sha256, file_size, status, validate_delay_ms,
+                   registered_ms, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
             (new_batch_uuid(), store_code, store_name, filename, str(file_path),
-             sha256, file_size, now_text()),
+             sha256, file_size, max(0, int(validate_delay_ms)), now_ms(), now_text()),
         )
         con.execute(
             """INSERT INTO stores(store_code, store_name, created_at) VALUES (?, ?, ?)
@@ -332,11 +334,11 @@ def mark_batch_failed(db_path: str | Path, batch_id: int, kind: str, message: st
     try:
         con.execute(
             """UPDATE merge_batches
-               SET status='failed', finished_at=?, error_kind=?, message=?,
+               SET status='failed', finished_at=?, finished_ms=?, error_kind=?, message=?,
                    total_orders=CASE WHEN ? > 0 THEN ? ELSE total_orders END,
                    total_items=CASE WHEN ? > 0 THEN ? ELSE total_items END
                WHERE id=?""",
-            (now_text(), kind, message[:1000],
+            (now_text(), now_ms(), kind, message[:1000],
              counts.get("total_orders", 0), counts.get("total_orders", 0),
              counts.get("total_items", 0), counts.get("total_items", 0), batch_id),
         )

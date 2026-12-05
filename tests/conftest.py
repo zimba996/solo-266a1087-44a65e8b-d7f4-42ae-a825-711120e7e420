@@ -31,6 +31,7 @@ def app(paths):
     application = create_app()
     yield application
     application.queue.stop()
+    application.pipeline.stop()
 
 
 @pytest.fixture
@@ -76,7 +77,14 @@ def upload_branch(client, path: Path, store_code: str = "ST-T", store_name: str 
 
 
 def run_queue(app) -> int:
-    return app.queue.drain()
+    """同步驱动“中心开单队列 + 合库两阶段流水线”到静止，返回处理的开单任务数。"""
+    jobs = app.queue.drain()
+    app.pipeline.drain()
+    return jobs
+
+
+def run_pipeline(app) -> dict:
+    return app.pipeline.drain()
 
 
 def batch_status(client, batch_id: int) -> dict:

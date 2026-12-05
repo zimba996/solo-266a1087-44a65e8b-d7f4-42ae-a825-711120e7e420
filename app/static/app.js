@@ -180,6 +180,30 @@
   }
 
   // ------------------------------------------------------------ 批次页轮询
+  var BATCH_STATUS_LABELS = {
+    queued: "已登记·待校验",
+    validating: "校验中",
+    validated: "校验通过·等登记顺序",
+    merging: "按登记顺序入库中",
+    processing: "处理中",
+    succeeded: "已完成",
+    failed: "失败"
+  };
+
+  function fmtPhaseMs(ms) {
+    if (!ms) return null;
+    return (ms / 1000).toFixed(2) + " 秒";
+  }
+
+  function setBatchPhase(phase, state, text) {
+    var step = document.querySelector('#batch-steps [data-phase="' + phase + '"]');
+    if (!step) return;
+    step.classList.remove("done", "running");
+    if (state) step.classList.add(state);
+    var t = step.querySelector(".time");
+    if (t && text) t.textContent = text;
+  }
+
   function initBatchPage() {
     var box = document.getElementById("batch-panel");
     if (!box) return;
@@ -195,23 +219,60 @@
     }
     setInterval(live, 200);
 
-    pollJson("/batches/" + encodeURIComponent(batchId) + "/status", 800, function (data) {
+    function renderPhases(b) {
+      if (b.validation_ms) {
+        setBatchPhase("validate", b.status === "validating" ? "running" : "done",
+          "耗时 " + fmtPhaseMs(b.validation_ms));
+      } else if (b.status === "validating") {
+        setBatchPhase("validate", "running", "校验中…");
+      } else if (b.validate_started_at) {
+        setBatchPhase("validate", "done", b.validate_started_at.slice(11));
+      }
+      if (b.merge_wait_ms) {
+        setBatchPhase("orderwait", b.status === "validated" ? "running" : "done",
+          "顺序等待 " + fmtPhaseMs(b.merge_wait_ms));
+      } else if (b.status === "validated") {
+        setBatchPhase("orderwait", "running", "等待更早批次入库…");
+      } else if (b.validated_at) {
+        setBatchPhase("orderwait", "done", b.validated_at.slice(11) + " 校验通过");
+      }
+      if (b.merge_ms) {
+        setBatchPhase("commit", "done", "入库 " + fmtPhaseMs(b.merge_ms));
+      } else if (b.status === "merging") {
+        setBatchPhase("commit", "running", "事务迁入中…");
+      } else if (b.merge_started_at) {
+        setBatchPhase("commit", "done", b.merge_started_at.slice(11));
+      }
+    }
+
+    function progressFor(b) {
+      switch (b.status) {
+        case "queued": return "批次已登记，等待校验线程调度……";
+        case "validating":
+          return "正在只读校验分库（表结构 / 重复单号 / 孤儿明细）；校验不占用中心库写锁，中心开单可同时入库……";
+        case "validated":
+          return "校验已通过；本批按登记顺序 #" + b.id + " 等待，更早批次结束后立即入库（后通过校验也不插队）……";
+        case "merging": return "正在单个事务内按登记顺序迁入订单、明细与单号对照……";
+        case "succeeded": return b.message || "合库完成。";
+        case "failed": return b.message || "合库失败，本批数据未生效；后续批次继续处理。";
+        default: return "已提交，等待流水线调度……";
+      }
+    }
+
+    pollJson("/batches/" + encodeURIComponent(batchId) + "/status", 700, function (data) {
       if (!data.found) return true;
       var b = data.batch;
       if (badgeEl) {
-        badgeEl.textContent = { queued: "排队中", processing: "合库中", succeeded: "已完成", failed: "失败" }[b.status] || b.status;
+        badgeEl.textContent = BATCH_STATUS_LABELS[b.status] || b.status;
         badgeEl.className = "badge badge-" + b.status;
       }
-      if (progressEl) {
-        progressEl.textContent = b.message || (b.status === "processing"
-          ? "正在单事务迁入订单与明细，期间开单请求会在队列中等候……"
-          : "已提交，等待 worker 调度……");
-      }
+      if (progressEl) progressEl.textContent = progressFor(b);
+      renderPhases(b);
       if (b.status === "succeeded" || b.status === "failed") {
         timerEl.dataset.terminal = "1";
         if (timerEl) timerEl.textContent = b.finished_at || "完成";
-        // 终态后刷新页面以渲染对照表 / 错误详情
-        setTimeout(function () { window.location.reload(); }, 700);
+        // 终态后刷新页面以渲染对照表 / 错误详情与统计
+        setTimeout(function () { window.location.reload(); }, 900);
         return true;
       }
       return false;

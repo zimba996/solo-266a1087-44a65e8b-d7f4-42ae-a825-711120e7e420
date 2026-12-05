@@ -14,8 +14,16 @@ services:
       RUN_QUEUE_WORKER: "1"
       MAX_UPLOAD_MB: "64"
       TZ: Asia/Shanghai
+      # 合库两阶段流水线：只读校验并发线程数（校验可乱序完成，
+      # 但入库始终按批次登记顺序串行）。
+      MERGE_VALIDATE_WORKERS: "2"
+      # 网页上传勾选“模拟慢校验”时，该批校验阶段额外等待的秒数，
+      # 用于在浏览器里演示“大分库校验久，中心开单在校验完成前入库”。
+      SLOW_VALIDATE_SECONDS: "8"
     volumes:
-      # 中心库与上传原件持久化到宿主机 ./data
+      # 中心库与上传原件持久化到宿主机 ./data；
+      # docker compose down 后再 up（或 restart）会用同一数据卷继续
+      # 处理排队/中断批次，已入库批次的单号对照与统计保留。
       - ./data:/app/data
     restart: unless-stopped
     healthcheck:

@@ -3,7 +3,8 @@
 {% block content %}
 <div class="page-head">
   <h1>开中心订单</h1>
-  <p>提交后进入任务队列：若此刻有合库任务在执行，开单会自动排队，任务页实时显示<strong>实际等待时长</strong>（提交 → 完成）。</p>
+  <p>提交后进入<strong>中心开单专用快速通道</strong>：分库的慢校验在独立线程并发进行，<strong>不会阻塞本单入库</strong>；
+    任务页实时显示<strong>实际等待时长</strong>（提交 → 完成，通常仅几十毫秒；仅当恰好撞上合库大事务写锁时会短暂等待）。</p>
 </div>
 
 <form id="order-form" method="post" action="{{ url_for('main.order_create') }}">

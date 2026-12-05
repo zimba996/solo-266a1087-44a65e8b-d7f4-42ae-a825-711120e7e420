@@ -114,12 +114,22 @@ table.data .num { text-align: right; font-variant-numeric: tabular-nums; }
 .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
 .badge-queued { background: var(--gray-soft); color: #4b5563; }
 .badge-processing { background: var(--amber-soft); color: var(--amber); }
+.badge-validating { background: #e0f2fe; color: #0369a1; }
+.badge-validated { background: #fef9c3; color: #854d0e; }
+.badge-merging { background: var(--amber-soft); color: var(--amber); }
 .badge-succeeded { background: var(--green-soft); color: var(--green); }
 .badge-failed { background: var(--red-soft); color: var(--red); }
 .badge-central { background: var(--primary-soft); color: var(--primary-dark); }
 .badge-merged { background: #f0ecfc; color: #6d28d9; }
 .badge-renum { background: var(--amber-soft); color: var(--amber); }
 .badge-muted { background: var(--gray-soft); color: var(--muted); }
+
+.check-line { display: flex; align-items: flex-start; gap: 8px; font-weight: 600; font-size: 13.5px; cursor: pointer; }
+.check-line input[type=checkbox] { width: 16px; height: 16px; margin-top: 3px; flex: 0 0 auto; }
+.slow-demo-row { border: 1px dashed #c7d6f7; background: #f6f9ff; border-radius: 8px; padding: 10px 12px; }
+.lane-counts { font-size: 13px; }
+.timing-row { display: flex; flex-wrap: wrap; gap: 10px 26px; font-size: 13.5px; color: #374151; }
+.timing-row strong { font-size: 14px; }
 
 .stat-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 18px; }
 @media (max-width: 800px) { .stat-cards { grid-template-columns: repeat(2, 1fr); } }

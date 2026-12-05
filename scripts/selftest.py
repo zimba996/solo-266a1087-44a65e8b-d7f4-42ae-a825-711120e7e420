@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
-"""交付前端到端自测：用与 Dockerfile 相同的 gunicorn 入口启动真实网页，验证：
+"""交付前端到端自测（两阶段流水线版）：用与 Dockerfile 完全相同的 gunicorn 入口
+拉起真实网页，验证本轮需求：
 
-  1. 重号按入库先后换号 + 客服 API 查单（前置中心单 DUP-001）；
-  2. 大合库进行中并发提交 12 个开单请求 —— 全部成功，任务记录真实等待时长，
-     且至少有任务确实排队（queue_wait_ms 明显 > 0）；
-  3. 孤儿明细分库合库失败 —— 批次 failed，订单/明细/对照计数不变；
-  4. 同一门店重传同一文件 —— 302 回到首次批次（reused=1），对照不变；
-  5. 数据库完整性与孤儿明细检查。
+  1. 同号规则：中心单先用掉原单号（网页开单 SHARED-NO），随后两个分库的重号旧单
+     按 `原号-门店编码` 换号；
+  2. 慢校验不挡开单：第一批勾选“模拟慢校验”（SLOW_VALIDATE_SECONDS=5），
+     第二批快速校验并先通过（观察到 validated 而首批仍 validating）；
+     慢校验窗口内并发提交 12 个网页开单，全部快速成功（total_wait 远小于校验窗口）；
+  3. 登记顺序入库：两批最终按批次 id 顺序提交（finished_ms 递增，后批有顺序等待）；
+  4. 前一批失败后继续下一批：孤儿明细分库 failed 回滚，其后的好批次成功迁入；
+  5. 3 万单压测分库合库成功、计数精确、完整性 ok；
+  6. 同店同文件重传回到首次批次（reused=1），对照不变；
+  7. /api/health 与 /api/queue 暴露开单通道与流水线状态。
+
+进程级“kill -9 + 原数据卷重启恢复”由 scripts/restart_check.py 单独验证；
+浏览器式演示驱动见 scripts/web_demo.py。
 
 用法：
     python scripts/selftest.py                 # 自动拉起临时 gunicorn
-    python scripts/selftest.py --base-url http://127.0.0.1:8000 --db /path/central.db
+    python scripts/selftest.py --base-url http://127.0.0.1:8000
 """
 from __future__ import annotations
 
@@ -37,6 +45,8 @@ from app.samplegen import (
     write_simple_branch,
     write_stress_branch,
 )
+
+SLOW_SECONDS = "5"
 
 
 class Report:
@@ -91,7 +101,7 @@ def wait_health(base: str, proc: subprocess.Popen | None = None, timeout: float 
     raise TimeoutError(f"server not healthy within {timeout}s: {last_err}")
 
 
-def wait_batch(base: str, batch_id: int, timeout: float = 180) -> dict:
+def wait_batch(base: str, batch_id: int, timeout: float = 240) -> dict:
     t0 = time.time()
     last = None
     while time.time() - t0 < timeout:
@@ -104,7 +114,7 @@ def wait_batch(base: str, batch_id: int, timeout: float = 180) -> dict:
     raise TimeoutError(f"batch {batch_id} did not finish: {last}")
 
 
-def wait_job(base: str, uuid_: str, timeout: float = 180) -> dict:
+def wait_job(base: str, uuid_: str, timeout: float = 240) -> dict:
     t0 = time.time()
     last = None
     while time.time() - t0 < timeout:
@@ -117,11 +127,19 @@ def wait_job(base: str, uuid_: str, timeout: float = 180) -> dict:
     raise TimeoutError(f"job {uuid_} did not finish: {last}")
 
 
-def upload_file(base: str, path: Path, store: str, store_name: str = "自测门店") -> tuple[int, str]:
+def batch_status(base: str, batch_id: int) -> dict:
+    return requests.get(f"{base}/batches/{batch_id}/status", timeout=10).json()["batch"]
+
+
+def upload_file(base: str, path: Path, store: str, store_name: str = "自测门店",
+                slow: bool = False) -> tuple[int, str]:
+    data = {"store_code": store, "store_name": store_name}
+    if slow:
+        data["slow"] = "1"
     with open(path, "rb") as fh:
         r = requests.post(
             f"{base}/merge/upload",
-            data={"store_code": store, "store_name": store_name},
+            data=data,
             files={"branch_file": (path.name, fh, "application/octet-stream")},
             allow_redirects=False, timeout=300,
         )
@@ -132,7 +150,8 @@ def upload_file(base: str, path: Path, store: str, store_name: str = "自测门�
     return batch_id, loc
 
 
-def post_order(base: str, *, customer: str, order_no: str = "", items: list[tuple] | None = None) -> str:
+def post_order(base: str, *, customer: str, order_no: str = "",
+               items: list[tuple] | None = None) -> str:
     items = items or [("自测商品", "SKU-1", "1", "10.00")]
     data: list[tuple[str, str]] = [
         ("order_no", order_no), ("customer_name", customer),
@@ -160,6 +179,8 @@ def spawn_server(workdir: Path, port: int):
         "UPLOAD_DIR": str(upload_dir),
         "SEED_DEMO": "0",
         "RUN_QUEUE_WORKER": "1",
+        "MERGE_VALIDATE_WORKERS": "2",
+        "SLOW_VALIDATE_SECONDS": SLOW_SECONDS,
         "MAX_UPLOAD_MB": "128",
         "PYTHONPATH": str(REPO),
         "TZ": "Asia/Shanghai",
@@ -174,173 +195,200 @@ def spawn_server(workdir: Path, port: int):
         "--error-logfile", str(workdir / "gunicorn-error.log"),
         "wsgi:app",
     ]
-    proc = subprocess.Popen(cmd, cwd=str(REPO), env=env, stdout=log_fh, stderr=subprocess.STDOUT)
+    # 新进程组，便于 restart_check 式整体 kill；本脚本结束时 terminate 主进程即可
+    proc = subprocess.Popen(cmd, cwd=str(REPO), env=env, stdout=log_fh,
+                            stderr=subprocess.STDOUT, start_new_session=True)
     base = f"http://127.0.0.1:{port}"
     wait_health(base, proc)
     return proc, base, data_dir / "central.db", log_fh
 
 
 def run_scenarios(base: str, db_path: Path | None, workdir: Path, rep: Report) -> None:
-    # ------------------------------------------------------------ 0. 健康检查
+    # ------------------------------------------------------------ 0. 健康/流水线 API
     h = requests.get(f"{base}/api/health", timeout=10).json()
-    rep.check("健康检查 /api/health", h.get("ok") is True and h.get("worker_alive") is True, json.dumps(h, ensure_ascii=False))
+    rep.check(
+        "健康检查：开单 worker 与合库流水线均存活",
+        h.get("ok") is True and h.get("worker_alive") is True and h.get("pipeline_alive") is True,
+        json.dumps(h, ensure_ascii=False),
+    )
+    q = requests.get(f"{base}/api/queue", timeout=10).json()
+    rep.check("队列 API 含开单计数与流水线各阶段计数",
+              "counts" in q and "pipeline" in q and "validating" in q["pipeline"],
+              json.dumps(q, ensure_ascii=False)[:300])
+    home = requests.get(f"{base}/", timeout=10).text
+    rep.check("原网页首页含“模拟慢校验”勾选框", 'name="slow"' in home and "慢校验" in home, "")
+    new_page = requests.get(f"{base}/orders/new", timeout=10).text
+    rep.check("中心开单页说明独立快速通道", "不会阻塞本单入库" in new_page, "")
 
-    # ------------------------------------------------------------ 1. 重号先后
-    good = workdir / "good_conflict.db"
-    write_simple_branch(good, store_code="ST-A", store_name="自测A店",
-                        order_nos=["DUP-001", "A-1001", "A-1002"], products_per_order=2)
-
-    uuid_pre = post_order(base, customer="中心先入库客户", order_no="DUP-001",
+    # ------------------------------------------------------------ 1. 同号：中心先占用 SHARED-NO
+    uuid_pre = post_order(base, customer="中心先入库客户", order_no="SHARED-NO",
                           items=[("中心在先商品", "C-1", 1, 9.9)])
     job_pre = wait_job(base, uuid_pre)
-    rep.check("前置中心单 DUP-001 开单成功（入库在先）",
-              job_pre["status"] == "succeeded" and job_pre["result_obj"].get("order_no") == "DUP-001",
+    rep.check("前置中心单 SHARED-NO 开单成功（中心先用原单号）",
+              job_pre["status"] == "succeeded" and job_pre["result_obj"].get("order_no") == "SHARED-NO",
               f"status={job_pre['status']} wait={job_pre.get('total_wait_ms')}ms err={job_pre.get('error','')}")
 
-    bid_a, _loc_a = upload_file(base, good, "ST-A", "自测A店")
-    batch_a = wait_batch(base, bid_a)
-    rep.check("含重号分库合库成功", batch_a["status"] == "succeeded",
-              f"batch#{bid_a} {batch_a['message'] or batch_a.get('error_kind','')}")
-    rep.check("仅 1 张重号旧单换号", batch_a["renumbered"] == 1 and batch_a["inserted_orders"] == 3,
-              f"renumbered={batch_a['renumbered']} inserted={batch_a['inserted_orders']}")
+    # ------------------------------------------------------------ 2. 慢校验 + 乱序通过 + 顺序入库
+    slow1 = workdir / "slow_reg1.db"
+    write_simple_branch(slow1, store_code="ST-REG1", store_name="登记一号店",
+                        order_nos=["SHARED-NO", "REG1-ONLY"], products_per_order=2)
+    fast2 = workdir / "fast_reg2.db"
+    write_simple_branch(fast2, store_code="ST-REG2", store_name="登记二号店",
+                        order_nos=["SHARED-NO", "REG2-ONLY"], products_per_order=1)
 
-    r = requests.get(f"{base}/api/lookup", params={"store_code": "ST-A", "original_no": "DUP-001"}, timeout=10)
-    mapping = r.json().get("mapping", {}) if r.status_code == 200 else {}
-    rep.check("凭门店+原单号查到换号后的中心单 DUP-001-ST-A",
-              r.status_code == 200 and mapping.get("central_order_no") == "DUP-001-ST-A" and mapping.get("renumbered") == 1,
-              f"http={r.status_code} mapping={mapping.get('central_order_no')}")
-    r2 = requests.get(f"{base}/api/lookup", params={"store_code": "ST-A", "original_no": "A-1001"}, timeout=10)
-    rep.check("无重号旧单保留原号 A-1001",
-              r2.status_code == 200 and r2.json()["mapping"]["central_order_no"] == "A-1001", "")
-    page = requests.get(f"{base}/orders", params={"q": "DUP-001"}, timeout=10).text
-    rep.check("订单列表同时可见在先 DUP-001 与换号 DUP-001-ST-A",
-              "DUP-001" in page and "DUP-001-ST-A" in page, "")
+    bid1, _loc1 = upload_file(base, slow1, "ST-REG1", "登记一号店", slow=True)
+    bid2, _loc2 = upload_file(base, fast2, "ST-REG2", "登记二号店", slow=False)
+    rep.check(f"两个批次登记成功（#{bid1} 先、#{bid2} 后）", bid1 < bid2, f"bid1={bid1} bid2={bid2}")
 
-    # ------------------------------------------------------------ 2. 并发开单
-    stress = workdir / "stress_concurrency.db"
-    t_gen = time.time()
-    write_stress_branch(stress, "ST-CONC", order_count=30000, items_per_order=2)
-    print(f"  压测分库生成 {stress.stat().st_size // 1024} KB，用时 {time.time()-t_gen:.2f}s", flush=True)
-
-    before_conc = counts(db_path) if db_path else None
-    bid_c, _ = upload_file(base, stress, "ST-CONC", "并发压测门店")
-
-    # 等批次进入 processing（合库事务已开始，窗口约 2 秒）
-    t0 = time.time()
-    while time.time() - t0 < 10:
-        b = requests.get(f"{base}/batches/{bid_c}/status", timeout=10).json()["batch"]
-        if b["status"] == "processing":
+    # 观察“后交的 B2 先通过校验”
+    saw_out_of_order = False
+    s1 = s2 = ""
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        s1 = batch_status(base, bid1)["status"]
+        s2 = batch_status(base, bid2)["status"]
+        if s2 == "validated" and s1 in ("queued", "validating"):
+            saw_out_of_order = True
             break
-        if b["status"] in ("succeeded", "failed"):
+        if s2 in ("succeeded", "failed"):
             break
         time.sleep(0.05)
+    rep.check("后登记批次先通过校验（B2=validated 时 B1 仍在校验）",
+              saw_out_of_order, f"b1={s1} b2={s2}")
 
+    # 慢校验窗口内并发提交 12 个网页开单，并记录每单完成时 B1 的阶段
     N = 12
-    submit_results: list[tuple[int, str | None, str | None]] = []
-    submit_lock = threading.Lock()
+    observations: list[dict] = []
+    obs_lock = threading.Lock()
 
-    def one_order(i: int):
+    def one_order(i: int) -> None:
         try:
-            u = post_order(base, customer=f"并发开单客户{i:02d}",
-                           items=[(f"并发商品{i}", f"CC-{i}", (i % 3) + 1, 12.5)])
-            with submit_lock:
-                submit_results.append((i, u, None))
+            u = post_order(base, customer=f"慢校验开单客户{i:02d}",
+                           items=[(f"慢窗口商品{i}", f"SL-{i}", (i % 3) + 1, 12.5)])
+            j = wait_job(base, u, timeout=120)
+            b1_now = batch_status(base, bid1)["status"]
+            with obs_lock:
+                observations.append({"i": i, "job": j, "b1_status_at_done": b1_now})
         except Exception as exc:  # noqa: BLE001
-            with submit_lock:
-                submit_results.append((i, None, f"{type(exc).__name__}: {exc}"))
+            with obs_lock:
+                observations.append({"i": i, "error": f"{type(exc).__name__}: {exc}"})
 
     wall_start = time.time()
     with ThreadPoolExecutor(max_workers=N) as pool:
         list(pool.map(one_order, range(N)))
     submit_wall = time.time() - wall_start
-    print(f"  {N} 个并发开单 HTTP 提交完成，墙钟 {submit_wall:.2f}s；等待任务终态…", flush=True)
+    print(f"  {N} 个慢窗口开单完成观察，墙钟 {submit_wall:.2f}s", flush=True)
 
-    jobs = []
-    for i, u, err in sorted(submit_results):
-        if err:
-            jobs.append({"_i": i, "status": "submit_error", "error": err})
-            continue
-        j = wait_job(base, u, timeout=240)
-        j["_i"] = i
-        jobs.append(j)
+    ok_obs = [o for o in observations if o.get("job", {}).get("status") == "succeeded"]
+    rep.check(f"慢校验期间 {N} 个网页开单全部成功", len(ok_obs) == N,
+              f"succeeded={len(ok_obs)}/{N} errors={[o.get('error') for o in observations if o.get('error')]}")
+    waits = sorted(o["job"].get("total_wait_ms", 0) for o in ok_obs)
+    max_wait = max(waits) if waits else -1
+    print("  慢窗口开单 total_wait_ms:", waits, flush=True)
+    rep.check("开单实际等待均远小于 5s 慢校验窗口（校验不挡开单）",
+              bool(waits) and max_wait < 3000, f"min={waits[0] if waits else None} max={max_wait}")
+    open_during = [o for o in ok_obs if o["b1_status_at_done"] in ("queued", "validating", "validated")]
+    rep.check("每张开单完成时首批分库仍未入库（开单先于分库入库）",
+              len(open_during) == N,
+              f"b1_status_at_done={sorted({o['b1_status_at_done'] for o in ok_obs})}")
 
-    ok_jobs = [j for j in jobs if j.get("status") == "succeeded"]
-    rep.check(f"合库期间 {N} 个并发开单全部成功", len(ok_jobs) == N,
-              f"succeeded={len(ok_jobs)}/{N} errors={[j.get('error') or j.get('status') for j in jobs if j.get('status') != 'succeeded']}")
+    b1 = wait_batch(base, bid1, timeout=120)
+    b2 = wait_batch(base, bid2, timeout=120)
+    rep.check("慢校验首批最终成功（2 单）", b1["status"] == "succeeded" and b1["inserted_orders"] == 2,
+              f"status={b1['status']} msg={b1.get('message','')[:120]}")
+    rep.check("快速次批最终成功（2 单）", b2["status"] == "succeeded" and b2["inserted_orders"] == 2,
+              f"status={b2['status']} msg={b2.get('message','')[:120]}")
+    rep.check("入库严格按登记顺序：B1 finished_ms < B2 finished_ms，且 B2 记录顺序等待",
+              b1["finished_ms"] and b2["finished_ms"] and b1["finished_ms"] < b2["finished_ms"]
+              and (b2.get("merge_wait_ms") or 0) >= 3000,
+              f"b1_finished={b1['finished_ms']} b2_finished={b2['finished_ms']} "
+              f"b2_merge_wait={b2.get('merge_wait_ms')}ms b1_validation={b1.get('validation_ms')}ms")
+    rep.check("慢校验耗时被如实记录（B1 validation_ms >= 4500）",
+              (b1.get("validation_ms") or 0) >= 4500, f"validation_ms={b1.get('validation_ms')}")
 
-    waits = sorted(j.get("total_wait_ms", 0) for j in ok_jobs)
-    qwaits = sorted(j.get("queue_wait_ms", 0) for j in ok_jobs)
-    if ok_jobs:
-        print("  实际等待 total_wait_ms:", [f"{w}" for w in waits], flush=True)
-        print("  排队等待 queue_wait_ms:", [f"{w}" for w in qwaits], flush=True)
-        rep.check("页面等待时长字段已记录（total_wait_ms 均为非负）", all(w >= 0 for w in waits),
-                  f"min={waits[0]}ms max={waits[-1]}ms")
-        rep.check("确有开单在合库期间排队（至少 1 单 queue_wait >= 100ms）", qwaits[-1] >= 100,
-                  f"max queue_wait={qwaits[-1]}ms")
-        rep.check("各单等待时长互不相同或存在排队梯度（FIFO 串行特征）",
-                  len({j.get("started_ms") for j in ok_jobs}) >= 1, "")
-
-    batch_c = wait_batch(base, bid_c, timeout=240)
-    rep.check("3 万单压测合库最终成功", batch_c["status"] == "succeeded"
-              and batch_c["inserted_orders"] == 30000 and batch_c["inserted_items"] == 60000,
-              f"status={batch_c['status']} orders={batch_c.get('inserted_orders')} items={batch_c.get('inserted_items')} "
-              f"msg={batch_c.get('message','')[:120]}")
+    # 同号对照：中心 SHARED-NO 保留；两批旧单分别换号
+    r = requests.get(f"{base}/api/lookup", params={"store_code": "ST-REG1", "original_no": "SHARED-NO"}, timeout=10)
+    m1 = r.json().get("mapping", {}) if r.status_code == 200 else {}
+    rep.check("ST-REG1/SHARED-NO -> SHARED-NO-ST-REG1（登记在先批次换号）",
+              r.status_code == 200 and m1.get("central_order_no") == "SHARED-NO-ST-REG1"
+              and m1.get("renumbered") == 1, f"mapping={m1.get('central_order_no')}")
+    r = requests.get(f"{base}/api/lookup", params={"store_code": "ST-REG2", "original_no": "SHARED-NO"}, timeout=10)
+    m2 = r.json().get("mapping", {}) if r.status_code == 200 else {}
+    rep.check("ST-REG2/SHARED-NO -> SHARED-NO-ST-REG2（后登记批次同样按规则换号）",
+              r.status_code == 200 and m2.get("central_order_no") == "SHARED-NO-ST-REG2"
+              and m2.get("renumbered") == 1, f"mapping={m2.get('central_order_no')}")
+    r = requests.get(f"{base}/api/lookup", params={"store_code": "ST-REG1", "original_no": "REG1-ONLY"}, timeout=10)
+    rep.check("不重号旧单 REG1-ONLY 保留原号",
+              r.status_code == 200 and r.json()["mapping"]["central_order_no"] == "REG1-ONLY", "")
+    page = requests.get(f"{base}/orders", params={"q": "SHARED-NO"}, timeout=10).text
+    rep.check("订单列表同时可见中心 SHARED-NO 与两个换号单",
+              "SHARED-NO" in page and "SHARED-NO-ST-REG1" in page and "SHARED-NO-ST-REG2" in page, "")
 
     if db_path:
-        after_conc = counts(db_path)
-        new_orders = after_conc["orders"] - (before_conc["orders"] if before_conc else 0)
-        # 基线已含场景 1 的前置 DUP-001 与 ST-A 3 单；本段新增：12 并发中心单 + 30000 压测合库单
-        expected_new = N + 30000
-        rep.check("并发段订单总数与预期一致（12 并发开单 + 30000 压测合库）",
-                  new_orders == expected_new, f"new_orders={new_orders} expected={expected_new}")
+        con = sqlite3.connect(str(db_path))
+        try:
+            central = con.execute("SELECT source FROM orders WHERE order_no='SHARED-NO'").fetchone()
+            dup = con.execute("SELECT COUNT(*) c FROM (SELECT order_no FROM orders GROUP BY order_no HAVING COUNT(*)>1)").fetchone()[0]
+            rep.check("中心 SHARED-NO 仍为 central 且全库无重复中心单号",
+                      central is not None and central[0] == "central" and dup == 0, f"central={central} dup={dup}")
+        finally:
+            con.close()
 
-    # ------------------------------------------------------------ 3. 合库失败
+    # ------------------------------------------------------------ 3. 失败续批 + 压测
     bad = workdir / "bad_orphan.db"
     write_demo_orphan_bad(bad)
     before_bad = counts(db_path) if db_path else None
     bid_bad, _ = upload_file(base, bad, "ST03", "东郊便民店")
     batch_bad = wait_batch(base, bid_bad, timeout=60)
-    rep.check("孤儿明细分库批次标记 failed",
+    rep.check("孤儿明细分库批次标记 failed(orphan_detail)",
               batch_bad["status"] == "failed" and batch_bad["error_kind"] == "orphan_detail",
               f"kind={batch_bad.get('error_kind')} msg={batch_bad.get('message','')[:160]}")
-    rep.check("失败原因明确提示找不到原单且整批不生效",
-              "找不到原单" in batch_bad["message"] and "全部不生效" in batch_bad["message"], "")
 
-    time.sleep(0.5)  # 等批次/任务状态落库
+    # 失败批之后再登记一个好批：必须继续处理并成功
+    after_bad_good = workdir / "after_failure.db"
+    write_simple_branch(after_bad_good, store_code="ST-AFTER", store_name="失败后续批门店",
+                        order_nos=["AFTER-1", "AFTER-2", "AFTER-3"], products_per_order=1)
+    bid_after, _ = upload_file(base, after_bad_good, "ST-AFTER", "失败后续批门店")
+    batch_after = wait_batch(base, bid_after, timeout=60)
+    rep.check("前一批失败后下一批继续处理并成功（失败不中断流水线）",
+              batch_after["status"] == "succeeded" and batch_after["inserted_orders"] == 3,
+              f"after#{bid_after} status={batch_after['status']} msg={batch_after.get('message','')[:120]}")
+    la = requests.get(f"{base}/api/lookup", params={"store_code": "ST-AFTER", "original_no": "AFTER-2"}, timeout=10)
+    rep.check("失败后续批的单号对照可查", la.status_code == 200
+              and la.json()["mapping"]["central_order_no"] == "AFTER-2", "")
+
+    time.sleep(0.3)
     after_bad = counts(db_path) if db_path else None
     if before_bad and after_bad:
-        rep.check("失败批次未写入任何订单/明细/对照（计数不变）",
-                  after_bad["orders"] == before_bad["orders"]
-                  and after_bad["items"] == before_bad["items"]
-                  and after_bad["mappings"] == before_bad["mappings"],
+        # 失败批与后续好批都已落库：失败批自身不写订单/明细/对照；后续批 +3 单
+        rep.check("失败批次未写入订单/明细/对照（回滚计数不变）",
+                  after_bad["orders"] - before_bad["orders"] == 3
+                  and after_bad["mappings"] - before_bad["mappings"] == 3,
                   f"before={before_bad} after={after_bad}")
-        rep.check("失败批次自身记录保留（批次 +1）", after_bad["batches"] == before_bad["batches"] + 1, "")
-
     lr = requests.get(f"{base}/api/lookup", params={"store_code": "ST03", "original_no": "ST03-0001"}, timeout=10)
-    rep.check("失败门店的订单查询返回 404（对照未生效）", lr.status_code == 404, f"http={lr.status_code}")
+    rep.check("失败门店查询返回 404", lr.status_code == 404, f"http={lr.status_code}")
 
-    if db_path:
-        con = sqlite3.connect(str(db_path))
-        try:
-            jrow = con.execute(
-                "SELECT j.status, j.error FROM jobs j JOIN merge_batches b ON b.job_id=j.id WHERE b.id=?",
-                (bid_bad,),
-            ).fetchone()
-            job_ok = (
-                jrow is not None and jrow[0] == "failed"
-                and ("找不到原单" in (jrow[1] or "") or "孤儿" in (jrow[1] or ""))
-            )
-            rep.check("对应队列任务也标记 failed 且错误一致", job_ok, f"job={jrow}")
-            st03 = con.execute("SELECT COUNT(*) FROM orders WHERE store_code='ST03'").fetchone()[0]
-            mp03 = con.execute("SELECT COUNT(*) FROM number_mappings WHERE store_code='ST03'").fetchone()[0]
-            rep.check("中心库无 ST03 订单与对照残留", st03 == 0 and mp03 == 0, f"orders={st03} mappings={mp03}")
-        finally:
-            con.close()
+    stress = workdir / "stress_30k.db"
+    t_gen = time.time()
+    write_stress_branch(stress, "ST-CONC", order_count=30000, items_per_order=2)
+    print(f"  压测分库生成 {stress.stat().st_size // 1024} KB，用时 {time.time()-t_gen:.2f}s", flush=True)
+    before_stress = counts(db_path) if db_path else None
+    bid_c, _ = upload_file(base, stress, "ST-CONC", "压测门店")
+    batch_c = wait_batch(base, bid_c, timeout=300)
+    rep.check("3 万单压测分库按序合库成功（30000 单 / 60000 明细）",
+              batch_c["status"] == "succeeded" and batch_c["inserted_orders"] == 30000
+              and batch_c["inserted_items"] == 60000,
+              f"status={batch_c['status']} orders={batch_c.get('inserted_orders')} "
+              f"items={batch_c.get('inserted_items')} merge_ms={batch_c.get('merge_ms')}")
+    if before_stress and db_path:
+        after_stress = counts(db_path)
+        delta_orders = after_stress["orders"] - before_stress["orders"]
+        rep.check("压测段订单总数增量精确为 30000", delta_orders == 30000, f"delta={delta_orders}")
 
     # ------------------------------------------------------------ 4. 重传幂等
     reup = workdir / "reup_same.db"
     write_simple_branch(reup, store_code="ST-R", store_name="复测门店",
-                         order_nos=["R-1", "R-2", "R-3"], products_per_order=1)
+                        order_nos=["R-1", "R-2", "R-3"], products_per_order=1)
     bid_r1, _ = upload_file(base, reup, "ST-R", "复测门店")
     batch_r = wait_batch(base, bid_r1)
     rep.check("首次上传复测文件成功", batch_r["status"] == "succeeded", batch_r.get("message", ""))
@@ -348,15 +396,14 @@ def run_scenarios(base: str, db_path: Path | None, workdir: Path, rep: Report) -
     first_no = m1["central_order_no"]
 
     bid_r2, loc_r2 = upload_file(base, reup, "ST-R", "复测门店")
-    rep.check("同店同文件重传 302 回到首次批次且带 reused=1",
+    rep.check("同店同文件重传 302 回到首次批次且 reused=1",
               bid_r2 == bid_r1 and f"/batches/{bid_r1}" in loc_r2 and "reused=1" in loc_r2,
-              f"first=#{bid_r1} second_loc={loc_r2}")
+              f"first=#{bid_r1} loc={loc_r2}")
     landing = requests.get(f"{base}{loc_r2}", timeout=10)
     rep.check("首次批次页提示“首次记录·重复上传”", landing.status_code == 200 and "首次" in landing.text, "")
 
-    # 再重传场景 1 的 good.db / ST-A，也应回到 bid_a
-    bid_a2, loc_a2 = upload_file(base, good, "ST-A", "自测A店")
-    rep.check("不同样例文件重传同样命中首次批次", bid_a2 == bid_a and "reused=1" in loc_a2, f"{loc_a2}")
+    bid_a2, loc_a2 = upload_file(base, slow1, "ST-REG1", "登记一号店", slow=True)
+    rep.check("慢校验样例文件重传同样命中首次批次", bid_a2 == bid1 and "reused=1" in loc_a2, f"{loc_a2}")
 
     if db_path:
         con = sqlite3.connect(str(db_path))
@@ -367,12 +414,19 @@ def run_scenarios(base: str, db_path: Path | None, workdir: Path, rep: Report) -
                 "SELECT central_order_no FROM number_mappings WHERE store_code='ST-R' AND original_order_no='R-1'"
             ).fetchone()[0]
             no_orders_r = con.execute("SELECT COUNT(*) FROM orders WHERE store_code='ST-R'").fetchone()[0]
-            rep.check("重传后批次/对照/订单均无重复", nb == 1 and nm == 3 and no_orders_r == 3 and no == first_no,
-                      f"batches={nb} mappings={nm} orders={no_orders_r} r1={no} vs first={first_no}")
+            rep.check("重传后批次/对照/订单无重复且对照号不变",
+                      nb == 1 and nm == 3 and no_orders_r == 3 and no == first_no,
+                      f"batches={nb} mappings={nm} orders={no_orders_r} r1={no} vs {first_no}")
         finally:
             con.close()
 
-    # ------------------------------------------------------------ 5. 完整性
+    # ------------------------------------------------------------ 5. 页面渲染 + 完整性
+    for path in ("/", "/lookup", "/orders/new", "/orders", f"/batches/{bid1}",
+                 f"/batches/{bid_bad}", "/jobs/nonexistent"):
+        code = requests.get(base + path, timeout=15).status_code
+        expected = 404 if path.endswith("/jobs/nonexistent") else 200
+        rep.check(f"页面 {path} -> {code}", code == expected, f"expected {expected}")
+
     if db_path:
         con = sqlite3.connect(str(db_path))
         try:
@@ -396,7 +450,6 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-url", help="复用已运行的服务，例如 http://127.0.0.1:8000")
     parser.add_argument("--db", help="配合 --base-url 使用的中心库路径（用于直接计数）")
-    parser.add_argument("--keep-workdir", action="store_true")
     args = parser.parse_args()
 
     rep = Report()
@@ -420,6 +473,7 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         rep.check("自测脚本未发生异常", False, f"{type(exc).__name__}: {exc}")
         import traceback
+
         traceback.print_exc()
         if proc is not None:
             err_log = workdir / "gunicorn-error.log"
@@ -428,19 +482,24 @@ def main() -> int:
                 print(err_log.read_text(errors="replace")[-3000:])
     finally:
         if proc is not None:
-            proc.terminate()
+            try:
+                os.killpg(os.getpgid(proc.pid), 15)  # SIGTERM 整个进程组
+            except ProcessLookupError:
+                pass
             try:
                 proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                try:
+                    os.killpg(os.getpgid(proc.pid), 9)
+                except ProcessLookupError:
+                    pass
                 proc.wait(timeout=10)
         if log_fh is not None:
             log_fh.close()
         report_path = workdir / "selftest-report.json"
         report_path.write_text(json.dumps(rep.checks, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"\n报告 JSON: {report_path}", flush=True)
-        if not args.keep_workdir:
-            print(f"（保留工作目录供排查：{workdir}；加 --keep-workdir 不影响清理逻辑，目录本就保留在 /tmp）")
+        print(f"（工作目录保留在 /tmp：{workdir}）", flush=True)
 
     passed = sum(1 for c in rep.checks if c["ok"])
     total = len(rep.checks)

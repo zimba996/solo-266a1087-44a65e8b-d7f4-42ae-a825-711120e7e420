@@ -1,17 +1,27 @@
 {% extends "base.html" %}
 {% block title %}合库批次 #{{ batch.id }} · {{ app_name }}{% endblock %}
+{% set status_labels = {
+  'queued': '已登记·待校验',
+  'validating': '校验中',
+  'validated': '校验通过·等登记顺序',
+  'merging': '按登记顺序入库中',
+  'processing': '处理中（旧状态恢复）',
+  'succeeded': '已完成',
+  'failed': '失败'
+} %}
 {% block content %}
 <div class="page-head flex-between">
   <div>
     <h1>合库批次 #{{ batch.id }}
       <span id="batch-status-badge" class="badge badge-{{ batch.status }}">
-        {{ {'queued':'排队中','processing':'合库中','succeeded':'已完成','failed':'失败'}[batch.status] }}
+        {{ status_labels[batch.status] if batch.status in status_labels else batch.status }}
       </span>
       {% if reused %}<span class="badge badge-central">首次记录·重复上传</span>{% endif %}
     </h1>
     <p>门店 <strong>{{ batch.store_code }}</strong>{% if batch.store_name %}（{{ batch.store_name }}）{% endif %}
        · 文件 <span class="mono">{{ batch.filename }}</span>
-       · SHA-256 <span class="mono" title="{{ batch.file_sha256 }}">{{ batch.file_sha256[:16] }}…</span></p>
+       · SHA-256 <span class="mono" title="{{ batch.file_sha256 }}">{{ batch.file_sha256[:16] }}…</span>
+       · 登记顺序 <strong>#{{ batch.id }}</strong></p>
   </div>
   <div>
     <a class="btn btn-secondary" href="{{ url_for('main.index') }}">← 返回上传页</a>
@@ -25,15 +35,59 @@
 </div>
 {% endif %}
 
-{% if batch.status in ('queued', 'processing') %}
-<section class="card" id="batch-panel" data-batch-id="{{ batch.id }}">
+{% if batch.status in ('queued', 'validating', 'validated', 'merging', 'processing') %}
+<section class="card" id="batch-panel" data-batch-id="{{ batch.id }}"
+         data-status="{{ batch.status }}"
+         data-validation-ms="{{ batch.validation_ms or 0 }}"
+         data-merge-wait-ms="{{ batch.merge_wait_ms or 0 }}"
+         data-merge-ms="{{ batch.merge_ms or 0 }}">
   <h2><span class="spinner"></span><span id="batch-progress-text">
-    {{ '已提交，等待队列调度……' if batch.status == 'queued' else '正在单事务迁入订单与明细，期间网页开单会在队列中等待……' }}
+    {% if batch.status == 'queued' %}批次已登记，等待校验线程调度……
+    {% elif batch.status == 'validating' %}正在只读校验分库（表结构 / 重复单号 / 孤儿明细）；校验不占用中心库写锁，中心开单可同时入库……
+    {% elif batch.status == 'validated' %}校验已通过；本批登记顺序为 #{{ batch.id }}，正在等待更早批次入库结束，随后严格按顺序迁入……
+    {% elif batch.status == 'merging' %}正在单个事务内按登记顺序迁入订单、明细与单号对照……
+    {% else %}任务处理中……{% endif %}
   </span></h2>
+
+  <div class="steps" id="batch-steps">
+    <div class="step done" data-phase="registered">
+      <div class="dot"></div><div class="label">① 登记</div>
+      <div class="time">{{ batch.created_at[11:] if batch.created_at else '' }}</div>
+    </div>
+    <div class="step {{ 'done' if batch.validate_started_at and batch.status not in ('queued',) and batch.status not in ('validating',) else ('running' if batch.status == 'validating' else '') }}" data-phase="validate">
+      <div class="dot"></div><div class="label">② 只读校验{{ '（含慢校验模拟）' if batch.validate_delay_ms else '' }}</div>
+      <div class="time" id="phase-validate-time">
+        {% if batch.validation_ms %}耗时 {{ '%.2f'|format(batch.validation_ms / 1000) }} 秒
+        {% elif batch.validate_started_at %}{{ batch.validate_started_at[11:] }} 开始{% else %}等待中{% endif %}
+      </div>
+    </div>
+    <div class="step {{ 'done' if batch.status in ('merging','succeeded') else ('running' if batch.status == 'validated' else '') }}" data-phase="orderwait">
+      <div class="dot"></div><div class="label">③ 按登记顺序等待</div>
+      <div class="time" id="phase-orderwait-time">
+        {% if batch.merge_wait_ms %}顺序等待 {{ '%.2f'|format(batch.merge_wait_ms / 1000) }} 秒
+        {% elif batch.validated_at %}{{ batch.validated_at[11:] }} 校验通过{% else %}—{% endif %}
+      </div>
+    </div>
+    <div class="step {{ 'done' if batch.status == 'succeeded' else ('running' if batch.status == 'merging' else '') }}" data-phase="commit">
+      <div class="dot"></div><div class="label">④ 事务入库</div>
+      <div class="time" id="phase-commit-time">
+        {% if batch.merge_ms %}入库 {{ '%.2f'|format(batch.merge_ms / 1000) }} 秒
+        {% elif batch.merge_started_at %}{{ batch.merge_started_at[11:] }} 开始{% else %}等待中{% endif %}
+      </div>
+    </div>
+  </div>
+
   <div class="flex-between mt-2">
-    <span class="muted small">批次提交于 {{ batch.created_at }}{% if batch.started_at %} · 开始处理 {{ batch.started_at }}{% endif %}</span>
+    <span class="muted small">
+      提交于 {{ batch.created_at }}
+      {% if batch.validate_started_at %} · 校验开始 {{ batch.validate_started_at }}{% endif %}
+      {% if batch.validated_at %} · 校验通过 {{ batch.validated_at }}{% endif %}
+      {% if batch.merge_started_at %} · 入库开始 {{ batch.merge_started_at }}{% endif %}
+    </span>
     <span class="timer-big" id="batch-timer" style="font-size:22px">0.0 s</span>
   </div>
+  <div class="hint mt-2">提示：校验可以并发、可以乱序完成；但入库协调器只处理当前登记顺序最早的批次，
+    所以即使后上传的分库先通过校验，也会等本批（或更早批次）按 #编号 顺序入库。</div>
 </section>
 {% endif %}
 
@@ -45,10 +99,12 @@
     {{ batch.message }}
   </div>
   <p class="small muted">
-    本次批次的订单、明细与单号对照均已随事务回滚，中心库中不会留下本门店数据。
+    本次批次的订单、明细与单号对照均已随事务回滚（或在校验阶段被拒绝），中心库中不会留下本门店数据。
+    流水线不会因本批失败而停止：<strong>登记顺序在本批之后的批次会继续校验、按顺序入库</strong>。
     请修正分库（例如补齐明细对应的原订单）后，以<strong>新文件</strong>重新上传；同一文件重复上传仍会返回此首次失败记录。
   </p>
   <a class="btn btn-primary" href="{{ url_for('main.lookup_page', store_code=batch.store_code) }}">验证查不到本批订单</a>
+  <a class="btn btn-secondary" href="{{ url_for('main.index') }}">返回上传页继续处理后续批次</a>
 </section>
 {% endif %}
 
@@ -59,6 +115,18 @@
   <div class="stat-card"><div class="label">重号换号</div><div class="value" style="color:var(--amber)">{{ batch.renumbered }}</div></div>
   <div class="stat-card"><div class="label">单号对照</div><div class="value">{{ batch.mappings_count }}</div></div>
 </div>
+<section class="card">
+  <div class="card-title">
+    <h2>批次耗时与入库顺序</h2>
+    <span class="small muted">登记 #{{ batch.id }} · 实际入库先后以本事务提交时刻为准</span>
+  </div>
+  <div class="timing-row">
+    <span>② 校验耗时 <strong class="mono">{% if batch.validation_ms %}{{ '%.2f'|format(batch.validation_ms / 1000) }} 秒{% else %}—{% endif %}</strong></span>
+    <span>③ 顺序等待 <strong class="mono">{% if batch.merge_wait_ms %}{{ '%.2f'|format(batch.merge_wait_ms / 1000) }} 秒{% else %}0.00 秒{% endif %}</strong></span>
+    <span>④ 入库事务 <strong class="mono">{% if batch.merge_ms %}{{ '%.2f'|format(batch.merge_ms / 1000) }} 秒{% else %}—{% endif %}</strong></span>
+    <span>完成于 <strong class="mono">{{ batch.finished_at or '—' }}</strong></span>
+  </div>
+</section>
 
 <section class="card">
   <div class="card-title">
@@ -101,11 +169,5 @@
   </div>
   {% endif %}
 </section>
-{% endif %}
-
-{% if batch.status in ('queued', 'processing') %}
-<script>
-  // 服务端已渲染初始状态；轮询脚本由 app.js 的 initBatchPage 接管
-</script>
 {% endif %}
 {% endblock %}

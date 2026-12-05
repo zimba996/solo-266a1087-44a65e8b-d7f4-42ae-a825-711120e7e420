@@ -18,8 +18,8 @@
 <div class="grid grid-2">
   <section class="card">
     <div class="card-title"><h2>上传门店分库</h2>
-      <span class="queue-pill"><span class="dot-live {{ 'off' if queue_counts.running == 0 and queue_counts.queued == 0 }}"></span>
-        队列：排队 {{ queue_counts.queued }} · 处理中 {{ queue_counts.running }}</span>
+      <span class="queue-pill"><span class="dot-live {{ 'off' if queue_counts.running == 0 and queue_counts.queued == 0 }}" id="order-dot"></span>
+        开单通道：排队 {{ queue_counts.queued }} · 处理中 {{ queue_counts.running }}</span>
     </div>
     <form action="{{ url_for('main.merge_upload') }}" method="post" enctype="multipart/form-data">
       <div class="form-row">
@@ -40,16 +40,38 @@
         <input type="file" id="branch_file" name="branch_file" accept=".db,.sqlite,.sqlite3,.db3" required>
         <div class="hint">文件内必须恰好有订单、明细两张用户表；明细表通过 <code class="schema">order_no</code> 关联订单原单号。</div>
       </div>
+      <div class="form-row slow-demo-row">
+        <label class="check-line" for="slow_check">
+          <input type="checkbox" id="slow_check" name="slow" value="1">
+          <span>🐢 演示慢校验：本批校验阶段额外等待约 {{ '%.0f'|format(slow_seconds) }} 秒</span>
+        </label>
+        <div class="hint">模拟“大分库校验得久”。校验在独立线程并发进行、不占用中心库；勾选后可立刻去
+          <a href="{{ url_for('main.order_new') }}">中心开单</a>，订单会在校验完成前入库。
+          各分库仍按批次登记顺序入库，与校验完成先后无关。</div>
+      </div>
       <div class="flex-between">
-        <button type="submit" class="btn btn-primary">上传并加入合库队列</button>
+        <button type="submit" class="btn btn-primary">上传并登记合库</button>
         <a class="btn btn-secondary" href="{{ url_for('main.lookup_page') }}">去查历史订单 →</a>
       </div>
     </form>
     <div class="alert-box alert-info mt-3">
+      <strong>两阶段流水线状态：</strong>
+      <span class="lane-counts">
+        待校验 <strong>{{ pipeline_counts.queued }}</strong> ·
+        校验中 <strong>{{ pipeline_counts.validating }}</strong> ·
+        校验通过·等顺序 <strong>{{ pipeline_counts.validated }}</strong> ·
+        入库中 <strong>{{ pipeline_counts.merging }}</strong> ·
+        成功 <strong style="color:var(--green)">{{ pipeline_counts.succeeded }}</strong> ·
+        失败 <strong style="color:var(--red)">{{ pipeline_counts.failed }}</strong>
+      </span>
+      <div class="small muted mt-1">校验可乱序完成；入库严格按批次 #编号（登记顺序）；前一批失败会自动继续下一批。</div>
+    </div>
+    <div class="alert-box alert-info mt-3">
       <strong>演示样例（仓库 <code class="schema">samples/</code> 目录，Docker 启动后可直接上传）：</strong><br>
       · <code class="mono">branch_store_01.db</code>（ST01 城南店，含与中心演示单重号的 SO-1001）<br>
       · <code class="mono">branch_store_02.db</code>（ST02 城北店，含重号 SO-1002）<br>
-      · <code class="mono">branch_bad_orphan.db</code>（ST03 含孤儿明细，用于验证整批失败回滚）
+      · <code class="mono">branch_bad_orphan.db</code>（ST03 含孤儿明细，用于验证整批失败回滚与后续批次继续）<br>
+      · 勾选上方“模拟慢校验”上传任意样例，即可演示慢校验期间网页开单立即入库。
     </div>
   </section>
 
@@ -68,7 +90,7 @@
             <td>{{ b.store_code }}<div class="small muted">{{ b.store_name }}</div></td>
             <td class="mono small" title="{{ b.filename }}">{{ b.filename[:22] }}</td>
             <td><span class="badge badge-{{ b.status }}">
-              {{ {'queued':'排队中','processing':'合库中','succeeded':'成功','failed':'失败'}[b.status] }}</span></td>
+              {{ {'queued':'已登记·待校验','validating':'校验中','validated':'等登记顺序','merging':'按序入库中','processing':'处理中','succeeded':'成功','failed':'失败'}[b.status] }}</span></td>
             <td class="num">{{ b.inserted_orders or b.total_orders }} / {{ b.renumbered }}</td>
             <td class="small muted">{{ b.created_at[5:16] }}</td>
           </tr>

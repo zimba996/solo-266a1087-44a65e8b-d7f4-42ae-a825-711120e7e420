@@ -25,8 +25,12 @@ ENV CENTRAL_DB=/app/data/central.db \
 
 EXPOSE 8000
 
-# 单 worker + 多线程：后台队列线程在同一进程内串行处理合库与开单，
-# 保证 SQLite 写路径串行、排队语义确定。
+# 单 worker + 多线程：同一进程内运行
+#   - 中心开单 FIFO 队列线程（短事务，不被分库校验阻塞）；
+#   - 合库校验线程池（并发只读校验，可乱序完成）；
+#   - 合库入库协调线程（严格按批次登记顺序串行提交）。
+# 因此不要把 WEB_CONCURRENCY 调到 >1；持久化在挂载数据卷中的 jobs/merge_batches
+# 表保证重启后恢复。
 CMD ["gunicorn", "-w", "1", "-k", "gthread", "--threads", "8", \
-     "-b", "0.0.0.0:8000", "--timeout", "120", "--access-logfile", "-", \
+     "-b", "0.0.0.0:8000", "--timeout", "300", "--access-logfile", "-", \
      "wsgi:app"]

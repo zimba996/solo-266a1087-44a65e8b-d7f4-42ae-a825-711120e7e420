@@ -55,6 +55,8 @@ def index():
             "succeeded": con.execute("SELECT COUNT(*) c FROM jobs WHERE status='succeeded'").fetchone()["c"],
             "failed": con.execute("SELECT COUNT(*) c FROM jobs WHERE status='failed'").fetchone()["c"],
         }
+        pipeline_counts = current_app.pipeline.counts()  # type: ignore[attr-defined]
+        pipeline_alive = getattr(current_app.pipeline, "is_alive", lambda: False)()  # type: ignore[attr-defined]
         stores = con.execute(
             "SELECT store_code, store_name FROM stores ORDER BY store_code"
         ).fetchall()
@@ -70,6 +72,8 @@ def index():
     return render_template(
         "index.html",
         batches=batches, queue_counts=queue_counts, stores=stores, stats=stats,
+        pipeline_counts=pipeline_counts, pipeline_alive=pipeline_alive,
+        slow_seconds=settings.demo_slow_seconds,
     )
 
 
@@ -113,6 +117,9 @@ def merge_upload():
 
     try:
         file_size = dest.stat().st_size
+        # 网页勾选“模拟慢校验”时，给本批校验阶段注入演示延迟（真实大库无需勾选）
+        slow_requested = request.form.get("slow", "").strip() in ("1", "on", "true", "yes")
+        validate_delay_ms = round(settings.demo_slow_seconds * 1000) if slow_requested else 0
         batch_id = create_batch(
             settings.db_path,
             store_code=store_code,
@@ -121,6 +128,7 @@ def merge_upload():
             file_path=dest,
             sha256=digest,
             file_size=file_size,
+            validate_delay_ms=validate_delay_ms,
         )
     except sqlite3.IntegrityError:
         # 并发重传竞态：另一请求已抢先创建 (门店, 文件哈希) 批次，按幂等返回首次
@@ -138,8 +146,12 @@ def merge_upload():
         flash(f"批次创建失败：{type(exc).__name__}: {exc}", "error")
         return redirect(url_for("main.index"))
 
-    job = current_app.queue.enqueue("merge", {"batch_id": batch_id})  # type: ignore[attr-defined]
-    current_app.logger.info("merge batch #%s enqueued as job %s", batch_id, job["job_uuid"])
+    # 登记即进入两阶段流水线：先并发只读校验，再按批次 id（登记顺序）串行入库。
+    # 中心开单走独立队列，不会被本批（甚至慢校验）阻塞。
+    current_app.pipeline.register(batch_id)  # type: ignore[attr-defined]
+    current_app.logger.info(
+        "merge batch #%s registered (slow_delay=%dms)", batch_id, validate_delay_ms
+    )
     return redirect(url_for("main.batch_detail", batch_id=batch_id))
 
 
@@ -346,8 +358,15 @@ def api_queue():
         }
     finally:
         con.close()
-    worker = getattr(current_app.queue, "is_worker_alive", lambda: False)()  # type: ignore[attr-defined]
-    return jsonify({"worker_alive": worker, "counts": counts})
+    order_worker = getattr(current_app.queue, "is_worker_alive", lambda: False)()  # type: ignore[attr-defined]
+    pipeline = current_app.pipeline  # type: ignore[attr-defined]
+    return jsonify({
+        "order_worker_alive": order_worker,
+        "worker_alive": order_worker,  # 兼容旧自测脚本
+        "pipeline_alive": getattr(pipeline, "is_alive", lambda: False)(),
+        "counts": counts,
+        "pipeline": getattr(pipeline, "counts", dict)(),
+    })
 
 
 @bp.route("/api/health")
@@ -358,7 +377,8 @@ def health():
     finally:
         con.close()
     worker = getattr(current_app.queue, "is_worker_alive", lambda: False)()  # type: ignore[attr-defined]
-    return jsonify({"ok": True, "worker_alive": worker})
+    pipeline_alive = getattr(current_app.pipeline, "is_alive", lambda: False)()  # type: ignore[attr-defined]
+    return jsonify({"ok": True, "worker_alive": worker, "pipeline_alive": pipeline_alive})
 
 
 # ---------------------------------------------------------------- 错误页

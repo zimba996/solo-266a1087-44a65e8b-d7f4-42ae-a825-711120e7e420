@@ -12,6 +12,23 @@ from typing import Any
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
+# 旧版本 merge_batches 缺少的列：启动时幂等 ALTER TABLE 补齐，
+# 保证“用原数据卷重启”时旧库（含上一版交付的数据卷）也能升级到两阶段流水线。
+BATCH_ADDED_COLUMNS: dict[str, str] = {
+    "registered_ms": "INTEGER NOT NULL DEFAULT 0",
+    "validate_delay_ms": "INTEGER NOT NULL DEFAULT 0",
+    "validate_started_at": "TEXT",
+    "validate_started_ms": "INTEGER NOT NULL DEFAULT 0",
+    "validated_at": "TEXT",
+    "validated_ms": "INTEGER NOT NULL DEFAULT 0",
+    "validation_ms": "INTEGER NOT NULL DEFAULT 0",
+    "merge_started_at": "TEXT",
+    "merge_started_ms": "INTEGER NOT NULL DEFAULT 0",
+    "merge_wait_ms": "INTEGER NOT NULL DEFAULT 0",
+    "finished_ms": "INTEGER NOT NULL DEFAULT 0",
+    "merge_ms": "INTEGER NOT NULL DEFAULT 0",
+}
+
 
 def now_text() -> str:
     """本地时间文本，毫秒精度，可直接字符串排序。"""
@@ -44,10 +61,20 @@ def connect(db_path: str | Path, *, autocommit: bool = False) -> sqlite3.Connect
     return con
 
 
+def _migrate(con: sqlite3.Connection) -> None:
+    """对已存在的旧库补齐新增列与索引（CREATE TABLE IF NOT EXISTS 不会改已有表）。"""
+    cols = {str(r["name"]).lower() for r in con.execute("PRAGMA table_info(merge_batches)")}
+    for name, ddl in BATCH_ADDED_COLUMNS.items():
+        if name.lower() not in cols:
+            con.execute(f"ALTER TABLE merge_batches ADD COLUMN {name} {ddl}")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_batches_status_id ON merge_batches(status, id)")
+
+
 def init_db(db_path: str | Path) -> None:
     con = connect(db_path, autocommit=True)
     try:
         con.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        _migrate(con)
     finally:
         con.close()
 

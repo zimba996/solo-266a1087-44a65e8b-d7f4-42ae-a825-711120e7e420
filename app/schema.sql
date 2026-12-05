@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS stores (
 );
 
 CREATE TABLE IF NOT EXISTS merge_batches (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,  -- 登记顺序：合库入库严格按此 id 升序
     batch_uuid      TEXT NOT NULL UNIQUE,
     store_code      TEXT NOT NULL,
     store_name      TEXT NOT NULL DEFAULT '',
@@ -16,8 +16,16 @@ CREATE TABLE IF NOT EXISTS merge_batches (
     file_path       TEXT NOT NULL,
     file_sha256     TEXT NOT NULL,
     file_size       INTEGER NOT NULL DEFAULT 0,
-    status          TEXT NOT NULL DEFAULT 'queued',  -- queued|processing|succeeded|failed
-    error_kind      TEXT NOT NULL DEFAULT '',         -- schema|orphan_detail|data|locked|...
+    -- 两阶段流水线状态：
+    --   queued     已登记，等待只读校验
+    --   validating 校验中（结构/重复单号/孤儿明细，可能很慢；不持中心库写锁）
+    --   validated  校验通过，等待“登记顺序”轮到本批入库
+    --   merging    按顺序执行单事务入库（订单/明细/对照/统计一起提交）
+    --   succeeded  已入库（对照与统计永久保留）
+    --   failed     校验或入库失败（终态；协调器继续处理后续批次）
+    -- 旧版状态 processing 在重启恢复时统一重置为 queued 重跑（合库事务原子，重跑安全）
+    status          TEXT NOT NULL DEFAULT 'queued',
+    error_kind      TEXT NOT NULL DEFAULT '',         -- schema|orphan_detail|data|validation|order_no_conflict|...
     message         TEXT NOT NULL DEFAULT '',
     total_orders    INTEGER NOT NULL DEFAULT 0,
     total_items     INTEGER NOT NULL DEFAULT 0,
@@ -27,12 +35,28 @@ CREATE TABLE IF NOT EXISTS merge_batches (
     skipped_existing INTEGER NOT NULL DEFAULT 0,
     mappings_count  INTEGER NOT NULL DEFAULT 0,
     job_id          INTEGER,
+    -- 计时与慢校验演示
+    registered_ms       INTEGER NOT NULL DEFAULT 0,  -- 登记时刻（提交上传）
+    validate_delay_ms   INTEGER NOT NULL DEFAULT 0,  -- 本批校验阶段人为/演示延迟（毫秒）
+    validate_started_at TEXT,
+    validate_started_ms INTEGER NOT NULL DEFAULT 0,
+    validated_at        TEXT,
+    validated_ms        INTEGER NOT NULL DEFAULT 0,  -- 校验通过时刻
+    validation_ms       INTEGER NOT NULL DEFAULT 0,  -- 校验阶段耗时（含演示延迟）
+    merge_started_at    TEXT,
+    merge_started_ms    INTEGER NOT NULL DEFAULT 0,
+    merge_wait_ms       INTEGER NOT NULL DEFAULT 0,  -- 校验通过 → 轮到入库 的顺序等待
+    finished_at         TEXT,
+    finished_ms         INTEGER NOT NULL DEFAULT 0,
+    merge_ms            INTEGER NOT NULL DEFAULT 0,  -- 入库事务耗时
     created_at      TEXT NOT NULL,
-    started_at      TEXT,
-    finished_at     TEXT,
+    started_at      TEXT,                            -- 兼容旧字段：首次进入处理的时间
     -- 同一门店 + 同一文件内容只允许一个批次：重传命中首次记录
     UNIQUE (store_code, file_sha256)
 );
+
+-- 协调器按登记顺序挑选最早的未终态批次
+CREATE INDEX IF NOT EXISTS idx_batches_status_id ON merge_batches(status, id);
 
 CREATE TABLE IF NOT EXISTS orders (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
